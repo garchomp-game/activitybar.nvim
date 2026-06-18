@@ -1,30 +1,12 @@
 local Split = require("nui.split")
+local Config = require("activitybar.config")
+local Item = require("activitybar.item")
+local Timer = require("activitybar.timer")
 
 local M = {}
 
-local defaults = {
-	position = "left",
-	width = 6,
-	item_height = 3,
-	auto_open = true,
-	mouse = true,
-	pinned = true,
-	spacing = 1,
-	items = {},
-	highlights = {
-		normal = "ActivityBarNormal",
-		active = "ActivityBarActive",
-		disabled = "ActivityBarDisabled",
-	},
-	highlight_definitions = {
-		normal = { link = "Normal" },
-		active = { bg = "#3a3a3a" },
-		disabled = { link = "Comment" },
-	},
-}
-
 local state = {
-	config = vim.deepcopy(defaults),
+	config = Config.merge(),
 	split = nil,
 	ns = vim.api.nvim_create_namespace("activitybar.nvim"),
 	line_to_item = {},
@@ -32,10 +14,6 @@ local state = {
 	refresh_timer = nil,
 	pinning = false,
 }
-
-local function merge_config(opts)
-	return vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
-end
 
 local function valid_split()
 	return state.split
@@ -96,7 +74,7 @@ local function apply_window_options()
 	end
 
 	local winid = state.split.winid
-	local width = math.max(state.config.width or defaults.width, 1)
+	local width = math.max(state.config.width or Config.defaults.width, 1)
 
 	pcall(vim.api.nvim_win_set_width, winid, width)
 	pcall(vim.api.nvim_set_option_value, "colorcolumn", "", { win = winid })
@@ -104,13 +82,6 @@ local function apply_window_options()
 	pcall(vim.api.nvim_set_option_value, "cursorline", false, { win = winid })
 	pcall(vim.api.nvim_set_option_value, "fillchars", "eob: ", { win = winid })
 	pcall(vim.api.nvim_set_option_value, "winfixwidth", true, { win = winid })
-end
-
-local function normalize_position(position)
-	if position == "right" then
-		return "right"
-	end
-	return "left"
 end
 
 local function move_to_edge()
@@ -136,26 +107,6 @@ local function has_floating_window()
 		end
 	end
 	return false
-end
-
-local function item_enabled(item)
-	if type(item.enabled) == "function" then
-		local ok, enabled = pcall(item.enabled, item)
-		return ok and enabled ~= false
-	end
-	return item.enabled ~= false
-end
-
-local function item_active(item)
-	if type(item.active) ~= "function" then
-		return false
-	end
-	local ok, active = pcall(item.active, item)
-	return ok and active == true
-end
-
-local function item_post_action(item)
-	return item.post_action ~= false
 end
 
 local function focus_filetype(filetype)
@@ -190,17 +141,6 @@ local function schedule_item_focus(item)
 	vim.defer_fn(function()
 		focus_item_target(item)
 	end, delay)
-end
-
-local function center(text, width)
-	text = text or ""
-	local text_width = vim.fn.strdisplaywidth(text)
-	if text_width >= width then
-		return text
-	end
-	local left = math.floor((width - text_width) / 2)
-	local right = width - text_width - left
-	return string.rep(" ", left) .. text .. string.rep(" ", right)
 end
 
 local function set_highlight(bufnr, line, group)
@@ -243,7 +183,7 @@ local function execute_in_target_window(fn)
 end
 
 local function execute_item(item)
-	if not item or not item_enabled(item) then
+	if not item or not Item.enabled(item) then
 		return
 	end
 
@@ -289,7 +229,7 @@ local function render()
 
 		for row = 1, item_height do
 			local text = row == icon_row and (item.icon or item.label or item.id or "?") or ""
-			lines[#lines + 1] = center(text, config.width)
+			lines[#lines + 1] = Item.center(text, config.width)
 			state.line_to_item[#lines] = item
 		end
 	end
@@ -300,9 +240,9 @@ local function render()
 
 	for line, item in pairs(state.line_to_item) do
 		local group = config.highlights.normal
-		if not item_enabled(item) then
+		if not Item.enabled(item) then
 			group = config.highlights.disabled
-		elseif item_active(item) then
+		elseif Item.active(item) then
 			group = config.highlights.active
 		end
 		set_highlight(bufnr, line, group)
@@ -460,6 +400,9 @@ function M.open()
 end
 
 function M.close()
+	Timer.stop(state, "pin_timer")
+	Timer.stop(state, "refresh_timer")
+
 	if state.split then
 		pcall(function()
 			state.split:unmount()
@@ -509,7 +452,7 @@ function M.pin()
 end
 
 function M.set_position(position)
-	state.config.position = normalize_position(position)
+	state.config.position = Config.normalize_position(position)
 
 	if valid_split() then
 		M.pin()
@@ -524,48 +467,20 @@ function M.toggle_position()
 end
 
 function M.schedule_pin()
-	if state.pin_timer then
-		state.pin_timer:stop()
-		state.pin_timer:close()
-	end
-
-	state.pin_timer = vim.uv.new_timer()
-	state.pin_timer:start(
-		20,
-		0,
-		vim.schedule_wrap(function()
-			if state.pin_timer then
-				state.pin_timer:close()
-				state.pin_timer = nil
-			end
-			M.pin()
-		end)
-	)
+	Timer.schedule(state, "pin_timer", 20, function()
+		M.pin()
+	end)
 end
 
 function M.schedule_refresh()
-	if state.refresh_timer then
-		state.refresh_timer:stop()
-		state.refresh_timer:close()
-	end
-
-	state.refresh_timer = vim.uv.new_timer()
-	state.refresh_timer:start(
-		50,
-		0,
-		vim.schedule_wrap(function()
-			if state.refresh_timer then
-				state.refresh_timer:close()
-				state.refresh_timer = nil
-			end
-			M.refresh()
-		end)
-	)
+	Timer.schedule(state, "refresh_timer", 50, function()
+		M.refresh()
+	end)
 end
 
 function M.execute_at_cursor()
 	local item = state.line_to_item[vim.fn.line(".")]
-	local run_post_action = item and item_post_action(item)
+	local run_post_action = item and Item.post_action(item)
 
 	execute_item(item)
 
@@ -581,8 +496,8 @@ function M.execute_at_cursor()
 end
 
 function M.setup(opts)
-	state.config = merge_config(opts)
-	state.config.position = normalize_position(state.config.position)
+	state.config = Config.merge(opts)
+	state.config.position = Config.normalize_position(state.config.position)
 	define_highlights()
 	create_commands()
 	create_autocmds()
